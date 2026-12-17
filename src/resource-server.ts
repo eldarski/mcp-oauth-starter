@@ -1,4 +1,4 @@
-import express from 'express';
+import express, { type RequestHandler } from 'express';
 import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -9,6 +9,11 @@ import type { OAuthTokenVerifier } from '@modelcontextprotocol/sdk/server/auth/p
 import { OAuthMetadataSchema } from '@modelcontextprotocol/sdk/shared/auth.js';
 
 export const SCOPES = { read: 'notes:read', write: 'notes:write' } as const;
+
+/** Scopes a tool needs beyond `notes:read`, which every request needs. The one place this is decided. */
+const TOOL_SCOPES: Record<string, string[]> = {
+  add_note: [SCOPES.write],
+};
 
 export type ResourceServerOptions = {
   /** The MCP endpoint URL. It is the resource identifier and the token audience. */
@@ -24,10 +29,6 @@ function userOf(auth: AuthInfo | undefined): string {
   const sub = auth?.extra?.sub;
   if (typeof sub !== 'string') throw new Error('No user on the request');
   return sub;
-}
-
-function denied(scope: string) {
-  return { isError: true, content: [{ type: 'text' as const, text: `This tool needs the ${scope} scope.` }] };
 }
 
 function buildMcpServer(): McpServer {
@@ -53,7 +54,6 @@ function buildMcpServer(): McpServer {
     'add_note',
     { description: 'Add a note for the signed-in user. Needs the notes:write scope.', inputSchema: { text: z.string().min(1).max(500) } },
     async ({ text }, { authInfo }) => {
-      if (!authInfo?.scopes.includes(SCOPES.write)) return denied(SCOPES.write);
       const user = userOf(authInfo);
       notesByUser.set(user, [...(notesByUser.get(user) ?? []), text]);
       return { content: [{ type: 'text', text: 'Saved.' }] };
@@ -61,6 +61,32 @@ function buildMcpServer(): McpServer {
   );
 
   return server;
+}
+
+/**
+ * Step-up authorization (MCP spec, 2025-11-25): a tool call that needs a scope the token lacks is
+ * answered with HTTP 403 `insufficient_scope`, naming every scope the client should ask for. The client
+ * then asks the user for the wider grant. A tool-level error could not do this: it never reaches OAuth.
+ */
+function requireToolScopes(resourceMetadataUrl: string): RequestHandler {
+  return (req, res, next) => {
+    const granted = req.auth?.scopes ?? [];
+    const messages: unknown[] = Array.isArray(req.body) ? req.body : [req.body];
+    const missing = new Set<string>();
+    for (const message of messages) {
+      const m = message as { method?: unknown; params?: { name?: unknown } } | null;
+      if (m?.method !== 'tools/call' || typeof m.params?.name !== 'string') continue;
+      for (const scope of TOOL_SCOPES[m.params.name] ?? []) if (!granted.includes(scope)) missing.add(scope);
+    }
+    if (missing.size === 0) return next();
+
+    const scope = [...new Set([...granted, ...missing])].join(' ');
+    const description = `This call needs the scope ${[...missing].join(' ')}`;
+    res
+      .status(403)
+      .set('WWW-Authenticate', `Bearer error="insufficient_scope", scope="${scope}", resource_metadata="${resourceMetadataUrl}", error_description="${description}"`)
+      .json({ error: 'insufficient_scope', error_description: description });
+  };
 }
 
 export async function createResourceServer(options: ResourceServerOptions) {
@@ -76,15 +102,16 @@ export async function createResourceServer(options: ResourceServerOptions) {
   // RFC 9728: /.well-known/oauth-protected-resource/mcp names the authorization server.
   app.use(mcpAuthMetadataRouter({ oauthMetadata, resourceServerUrl: options.resource, scopesSupported: Object.values(SCOPES) }));
 
+  const resourceMetadataUrl = getOAuthProtectedResourceMetadataUrl(options.resource);
   const auth = requireBearerAuth({
     verifier: options.verifier,
     requiredScopes: [SCOPES.read],
     expectedResource: options.resource,
-    resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(options.resource),
+    resourceMetadataUrl,
   });
 
   // Stateless Streamable HTTP: one server and transport per request.
-  app.post(options.resource.pathname, auth, async (req, res) => {
+  app.post(options.resource.pathname, auth, requireToolScopes(resourceMetadataUrl), async (req, res) => {
     const server = buildMcpServer();
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on('close', () => {

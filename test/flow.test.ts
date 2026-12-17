@@ -136,49 +136,92 @@ describe('discovery', () => {
   });
 });
 
+/**
+ * An SDK OAuth client provider that "opens the browser" by following the redirect itself.
+ * `keepRefreshToken: false` models a client that stores only access tokens.
+ */
+function sdkProvider({ keepRefreshToken = true } = {}) {
+  const state = {
+    clientInfo: undefined as OAuthClientInformationMixed | undefined,
+    tokens: undefined as OAuthTokens | undefined,
+    codeVerifier: '',
+    code: '',
+    authorizeUrls: [] as URL[],
+  };
+  const provider: OAuthClientProvider = {
+    redirectUrl: REDIRECT_URI,
+    clientMetadata: { redirect_uris: [REDIRECT_URI], token_endpoint_auth_method: 'none', client_name: 'sdk-client' },
+    clientInformation: () => state.clientInfo,
+    saveClientInformation: info => void (state.clientInfo = info),
+    tokens: () => state.tokens,
+    saveTokens: t => void (state.tokens = keepRefreshToken ? t : { ...t, refresh_token: undefined }),
+    saveCodeVerifier: v => void (state.codeVerifier = v),
+    codeVerifier: () => state.codeVerifier,
+    redirectToAuthorization: async url => {
+      state.authorizeUrls.push(url);
+      const res = await fetch(url, { redirect: 'manual' });
+      state.code = new URL(res.headers.get('location')!).searchParams.get('code')!;
+    },
+  };
+  return { provider, state };
+}
+
+/** Connects the SDK client, completing the first sign-in the way an app does after the redirect. */
+async function connectWithSdk(provider: OAuthClientProvider, state: { code: string }) {
+  const first = new StreamableHTTPClientTransport(resource, { authProvider: provider });
+  await expect(new Client({ name: 'c', version: '1' }).connect(first)).rejects.toThrow(UnauthorizedError);
+  await first.finishAuth(state.code);
+  const transport = new StreamableHTTPClientTransport(resource, { authProvider: provider });
+  const client = new Client({ name: 'c', version: '1' });
+  await client.connect(transport);
+  return { client, transport };
+}
+
 describe('the SDK client, end to end', () => {
   it('discovers, registers, signs in with PKCE and calls a tool', async () => {
-    let clientInfo: OAuthClientInformationMixed | undefined;
-    let tokens: OAuthTokens | undefined;
-    let codeVerifier = '';
-    let code = '';
-
-    const provider: OAuthClientProvider = {
-      redirectUrl: REDIRECT_URI,
-      clientMetadata: { redirect_uris: [REDIRECT_URI], token_endpoint_auth_method: 'none', client_name: 'sdk-client' },
-      clientInformation: () => clientInfo,
-      saveClientInformation: info => void (clientInfo = info),
-      tokens: () => tokens,
-      saveTokens: t => void (tokens = t),
-      saveCodeVerifier: v => void (codeVerifier = v),
-      codeVerifier: () => codeVerifier,
-      // A browser would open this URL. Here we follow it and read the code from the redirect.
-      redirectToAuthorization: async url => {
-        const res = await fetch(url, { redirect: 'manual' });
-        code = new URL(res.headers.get('location')!).searchParams.get('code')!;
-      },
-    };
-
-    const first = new StreamableHTTPClientTransport(resource, { authProvider: provider });
-    await expect(new Client({ name: 'c', version: '1' }).connect(first)).rejects.toThrow(UnauthorizedError);
-    await first.finishAuth(code);
-
-    const client = new Client({ name: 'c', version: '1' });
-    await client.connect(new StreamableHTTPClientTransport(resource, { authProvider: provider }));
+    const { provider, state } = sdkProvider();
+    const { client } = await connectWithSdk(provider, state);
     const who = JSON.parse(text(await client.callTool({ name: 'whoami', arguments: {} })));
     expect(who.user).toBe('alice');
-    expect(who.scopes).toContain(SCOPES.read);
+    expect(who.scopes).toEqual([SCOPES.read]);
     await client.close();
   });
+
+  /** Signs in read-only, then writes: expects one step-up authorization that asks for both scopes. */
+  async function stepUp(keepRefreshToken: boolean) {
+    const { provider, state } = sdkProvider({ keepRefreshToken });
+    const { client, transport } = await connectWithSdk(provider, state);
+
+    await expect(client.callTool({ name: 'add_note', arguments: { text: 'step-up' } })).rejects.toThrow(UnauthorizedError);
+    expect(state.authorizeUrls.at(-1)!.searchParams.get('scope')).toBe(`${SCOPES.read} ${SCOPES.write}`);
+
+    await transport.finishAuth(state.code);
+    expect(text(await client.callTool({ name: 'add_note', arguments: { text: 'step-up' } }))).toBe('Saved.');
+    await client.close();
+  }
+
+  it('steps up: a write sends the user to authorize notes:write, then succeeds', () => stepUp(false));
+
+  // SDK 1.32.2 refreshes with the old scope instead of asking the user, then gives up with
+  // "Server returned 403 after trying upscoping". Fixed on the SDK's main branch (#2346); v1 backport: #3114.
+  // https://github.com/modelcontextprotocol/typescript-sdk/issues/2255
+  // When this starts to pass after an SDK update, vitest reports it: remove `.fails`.
+  it.fails('steps up also when the client holds a refresh token (SDK v1 issue #2255)', () => stepUp(true));
 });
 
 describe('scopes', () => {
-  it('refuses a write with a read-only token', async () => {
+  it('answers a write with a read-only token with 403 insufficient_scope and the scopes to ask for', async () => {
     const { tokens } = await signIn({ scope: SCOPES.read, user: 'bob' });
-    const client = await connect(tokens.access_token);
-    const result = await client.callTool({ name: 'add_note', arguments: { text: 'hi' } });
-    expect(result.isError).toBe(true);
-    await client.close();
+    const res = await fetch(resource, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${tokens.access_token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'add_note', arguments: { text: 'hi' } } }),
+    });
+    expect(res.status).toBe(403);
+    const header = res.headers.get('www-authenticate')!;
+    expect(header).toContain('error="insufficient_scope"');
+    expect(header).toContain(`scope="${SCOPES.read} ${SCOPES.write}"`);
+    expect(header).toContain('resource_metadata="');
   });
 
   it('keeps each user to their own notes', async () => {
